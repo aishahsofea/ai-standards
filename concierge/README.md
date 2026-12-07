@@ -36,6 +36,22 @@ A voice note from you is handled as if you had typed what it says. It is off unt
 - One difference from typed text: a transcript of `undo` is refused, because `undo` deletes a comment without a confirm. Type it.
 - A note that is over the size cap, cannot be fetched, fails to transcribe or is silent gets a one-line reply and goes nowhere.
 
+## Factory intake
+
+Label an open issue `factory:ready` and the concierge starts it with no chat input. Every 3 minutes it lists the open `factory:ready` issues in each configured repo, oldest first, and starts each new one with `pipeline run --issue N --headless --worktree --json --events <log>` under the slug the pipeline uses (`<number>-<title>`, e.g. `47-add-dark-mode`). Chat starts and issue starts share `max_concurrent` and `daily_cap_usd`.
+
+- When the run launches, the label becomes `factory:running` and the chat gets "started shop#47: Add dark mode". A run queued behind `max_concurrent` keeps `factory:ready` until it launches.
+- An issue whose run already exists in `state.json` or under `.agent/runs/<slug>/` is never started again, whatever its label.
+- With the daily cap reached, the issue keeps `factory:ready` and the chat is told once per issue; it starts on the first poll after the cap allows.
+- A failed `gh issue list` is reported once per repo until a poll succeeds. A failed relabel is reported with the start message, and the run keeps going.
+
+Create the labels once in each repo; `gh` cannot add a label that does not exist:
+
+```sh
+gh label create factory:ready --description "Start a pipeline run"
+gh label create factory:running --description "A pipeline run is going"
+```
+
 ## Progress events
 
 For each run the concierge starts, the pipeline is run with `--events <home>/logs/<repo>-<slug>.events.jsonl`. After each poll the concierge reads the new complete lines, remembers the byte offset in `state.json` (so a restart never repeats a message) and sends one short message without a notification sound for `plan-posted` ("plan posted"), `review-failed` ("review failed, starting fix round 1 of 2"), `ci-green` ("CI green") and `blocked` ("blocked: <stage>"). Other events are ignored. These messages never carry buttons, create nothing a reply can attach to and post nothing to the issue. A malformed line is skipped; a half-written last line waits until it ends with a newline.
@@ -47,7 +63,7 @@ When a run stops at a stage that posted a `<stage>.blocked` report, the stop mes
 | Module | Role |
 |---|---|
 | `app.py` | `Concierge`: routes chat events, the confirm layer, `main` |
-| `supervisor.py` | Spawns and resumes `pipeline run ... --headless --worktree --json --events <log>`, caps, `caffeinate`, startup recovery; `poll` returns `Outcome`s and `Progress` events |
+| `supervisor.py` | Spawns (from an idea or `--issue N`) and resumes `pipeline run ... --headless --worktree --json --events <log>`, caps, `caffeinate`, startup recovery; `poll` returns `Outcome`s and `Progress` events |
 | `notifier.py` | `build_prompt(request, comments)` returns the phone-sized summary and `Choice` buttons |
 | `poster.py` | Re-reads the issue and posts only if the request is unchanged and undecided; `undo` |
 | `actions.py` | Action table, `render_comment` (the only place comment text is made) |
@@ -56,10 +72,10 @@ When a run stops at a stage that posted a `<stage>.blocked` report, the stop mes
 | `telegram.py` | `TelegramChat`: Bot API long polling, inline buttons, owner-only, voice download; `bot_http` and `bot_download` are the only code that holds the token |
 | `voice.py` | `Transcriber` protocol (`transcribe(audio) -> str`), `CommandTranscriber` (runs your local command) |
 | `chat.py` | `Chat` protocol (`send(text, choices, silent) -> message_id`, `poll(timeout) -> [Event]`), `StdinChat` |
-| `issue.py` | `GitHubIssue`, the `gh` gateway for one run |
+| `issue.py` | `GitHubIssue`, the `gh` gateway for one run; `GitHubLabels`, a repo's `factory:ready` issues and label swaps |
 | `state.py` | `~/.concierge/state.json`, a cache keyed by chat message id |
 
-Tests use `tests/fakes.py` (`FakeIssue`, `FakeSpawn`, `FakeProcess`) and the fakes at the top of `tests/test_app.py` (`FakeChat`, `FakeInterpreter`, `World`).
+Tests use `tests/fakes.py` (`FakeIssue`, `FakeLabels`, `FakeSpawn`, `FakeProcess`) and the fakes at the top of `tests/test_app.py` (`FakeChat`, `FakeInterpreter`, `World`).
 
 ## Behaviour worth knowing
 

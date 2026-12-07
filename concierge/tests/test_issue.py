@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from concierge.issue import GitHubIssue
+from concierge.issue import GitHubIssue, GitHubLabels, ReadyIssue
 from pipeline.forge import RunState
 
 
@@ -57,3 +57,20 @@ def test_delete_targets_the_comment(repo):
 def test_head_is_read_in_the_runs_worktree(repo):
     issue, calls = issue_with(repo[0], "abc123")
     assert issue.head() == "abc123" and calls[0] == (("git", "rev-parse", "HEAD"), repo[1])
+
+
+def test_ready_lists_open_factory_ready_issues_oldest_first(tmp_path):
+    calls = []
+
+    def run(command, cwd, retry=False):
+        calls.append((command, cwd))
+        return json.dumps([{"number": 9, "title": "Later"}, {"number": 4, "title": "Sooner"}])
+
+    assert GitHubLabels(tmp_path, run).ready() == [ReadyIssue(4, "Sooner"), ReadyIssue(9, "Later")]
+    assert calls == [(("gh", "issue", "list", "--label", "factory:ready", "--state", "open", "--json", "number,title"), tmp_path)]
+
+
+def test_relabel_swaps_one_label_for_another(tmp_path):
+    calls = []
+    GitHubLabels(tmp_path, lambda command, cwd, retry=False: calls.append(command) or "").relabel(4, "factory:ready", "factory:running")
+    assert calls == [("gh", "issue", "edit", "4", "--remove-label", "factory:ready", "--add-label", "factory:running")]

@@ -123,23 +123,22 @@ class Supervisor:
 
     def check(self, repo: str, idea: str) -> RunId | str:
         """The run `start` would create, or why it would be refused."""
-        if repo not in self.config.repos:
-            return f"no repo named '{repo}'"
         if idea.lstrip().startswith("-"):
             return "the idea cannot start with '-'"
-        try:
-            run = RunId(repo, slugify(idea))
-        except ValueError as error:
-            return str(error)
-        if str(run) in self.state.runs or (run_path(self.config.repos[repo], run.slug) / "state.json").exists():
-            return f"a run named '{run.slug}' already exists in {repo}"
-        return self._cap_refusal() or run
+        return self._check(repo, idea)
 
     def start(self, repo: str, idea: str) -> RunId | str:
         run = self.check(repo, idea)
         if isinstance(run, str):
             return run
         return refusal if (refusal := self._submit(run, [idea])) else run
+
+    def start_issue(self, repo: str, number: int, title: str) -> RunId | str:
+        """Starts `pipeline run --issue` under the slug the pipeline derives from the issue."""
+        run = self._check(repo, f"{number} {title}")
+        if isinstance(run, str):
+            return run
+        return refusal if (refusal := self._submit(run, ["--issue", str(number)])) else run
 
     def resume(self, run: RunId) -> str | None:
         return self._submit(run, ["--resume", run.slug])
@@ -206,7 +205,23 @@ class Supervisor:
         record.events_offset += len(complete)
         return [progress for line in complete.splitlines() if (progress := parse_progress(run, line))]
 
-    def _cap_refusal(self) -> str | None:
+    def _check(self, repo: str, name: str) -> RunId | str:
+        if repo not in self.config.repos:
+            return f"no repo named '{repo}'"
+        try:
+            run = RunId(repo, slugify(name))
+        except ValueError as error:
+            return str(error)
+        if self._exists(run):
+            return f"a run named '{run.slug}' already exists in {repo}"
+        return self.cap_refusal() or run
+
+    def _exists(self, run: RunId) -> bool:
+        record = self.state.runs.get(str(run))
+        # A run capped before it launched left nothing behind, so it may start once the cap allows.
+        return (record is not None and record.status != "capped") or (run_path(self.config.repos[run.repo], run.slug) / "state.json").exists()
+
+    def cap_refusal(self) -> str | None:
         if self.spent_today() >= self.config.daily_cap_usd:
             return f"the daily spend cap of ${self.config.daily_cap_usd:.2f} is reached (${self.spent_today():.2f} spent)"
         return None
@@ -214,7 +229,7 @@ class Supervisor:
     def _submit(self, run: RunId, tail: list[str]) -> str | None:
         if run in self.processes or run in self.queue:
             return f"'{run}' is already running"
-        if refusal := self._cap_refusal():
+        if refusal := self.cap_refusal():
             return refusal
         self.state.runs.setdefault(str(run), RunRecord())
         self.jobs[run] = tail

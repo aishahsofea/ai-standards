@@ -11,7 +11,8 @@ from concierge.poster import Poster
 from concierge.state import RunId, RunRecord, State
 from concierge.supervisor import Supervisor
 from concierge.voice import TranscriptionError
-from fakes import FakeCaffeinate, FakeIssue, FakeSpawn
+from concierge.issue import ReadyIssue
+from fakes import FakeCaffeinate, FakeIssue, FakeLabels, FakeSpawn
 from pipeline.forge import first_command
 
 RUN = RunId("shop", "dark-mode")
@@ -80,7 +81,15 @@ class World:
         self.supervisor = Supervisor(self.config, self.state, self.spawn, tmp_path / "logs", FakeCaffeinate(), lambda: "2026-11-14")
         self.chat, self.interpreter, self.transcriber = FakeChat(), FakeInterpreter(), FakeTranscriber()
         self.issues: dict[RunId, FakeIssue] = {}
-        self.app = Concierge(self.state, self.supervisor, Poster(self.state, self.issue), self.chat, self.interpreter, self.issue, self.transcriber)
+        self.labels: dict[str, FakeLabels] = {}
+        self.now = 0.0
+        self.app = Concierge(
+            self.state, self.supervisor, Poster(self.state, self.issue), self.chat, self.interpreter, self.issue, self.labels_for, self.transcriber,
+            clock=lambda: self.now,
+        )
+
+    def labels_for(self, repo):
+        return self.labels.setdefault(repo, FakeLabels())
 
     def issue(self, run=RUN):
         if run not in self.issues:
@@ -402,7 +411,7 @@ def test_startup_resumes_known_runs_and_a_restart_does_not_repeat_the_notice(w, 
     chat = FakeChat()
     spawn = FakeSpawn()
     supervisor = Supervisor(w.config, state, spawn, tmp_path / "logs", FakeCaffeinate(), lambda: "2026-11-14")
-    app = Concierge(state, supervisor, Poster(state, w.issue), chat, FakeInterpreter(), w.issue)
+    app = Concierge(state, supervisor, Poster(state, w.issue), chat, FakeInterpreter(), w.issue, w.labels_for)
     app.start()
     assert len(spawn.processes) == 1 and "--resume" in spawn.processes[0].argv
     spawn.processes[0].exit(3, status="waiting", stage="plan", request="plan")
@@ -712,3 +721,84 @@ def test_resume_with_several_stopped_names_them(w):
 def test_resume_with_nothing_stopped_says_so(w):
     w.say("resume")
     assert w.chat.last[1] == "No run is stopped." and w.runs_started == 0
+
+
+INTAKE = ReadyIssue(47, "Factory ready intake")
+INTAKE_RUN = RunId("shop", "47-factory-ready-intake")
+
+
+def poll_intake(w):
+    w.now += 600
+    w.app.tick(0)
+
+
+def test_a_factory_ready_issue_starts_once_and_becomes_running(w):
+    w.labels_for("shop").ready_issues.append(INTAKE)
+    poll_intake(w)
+    assert w.runs_started == 1 and w.spawn.processes[0].argv[1:4] == ["run", "--issue", "47"]
+    assert INTAKE_RUN in w.supervisor.processes
+    assert w.labels["shop"].relabels == [(47, "factory:ready", "factory:running")]
+    assert w.chat.last[1] == "started shop#47: Factory ready intake"
+    poll_intake(w)
+    assert w.runs_started == 1 and len(w.chat.sent) == 1
+
+
+def test_the_label_changes_when_a_queued_issue_launches_not_when_it_is_queued(w):
+    for run in (RUN, OTHER, RunId("shop", "third")):
+        w.supervisor.resume(run)
+    w.labels_for("shop").ready_issues.append(INTAKE)
+    poll_intake(w)
+    assert INTAKE_RUN in w.supervisor.queue and w.labels["shop"].relabels == [] and w.chat.sent == []
+    poll_intake(w)
+    assert w.runs_started == 3 and w.chat.sent == []
+    w.finish(RUN, 0, status="finished")
+    assert w.runs_started == 4 and w.labels["shop"].relabels == [(47, "factory:ready", "factory:running")]
+    assert w.chat.last[1] == "started shop#47: Factory ready intake"
+
+
+def test_an_issue_whose_run_already_exists_is_left_alone(w, tmp_path):
+    w.state.runs[str(INTAKE_RUN)] = RunRecord("finished")
+    (tmp_path / "shop" / ".agent" / "runs" / "48-labels").mkdir(parents=True)
+    (tmp_path / "shop" / ".agent" / "runs" / "48-labels" / "state.json").write_text("{}")
+    w.labels_for("shop").ready_issues += [INTAKE, ReadyIssue(48, "Labels")]
+    poll_intake(w)
+    assert w.runs_started == 0 and w.labels["shop"].relabels == [] and w.chat.sent == []
+
+
+def test_a_reached_daily_cap_keeps_the_issue_ready_and_says_so_once(w):
+    w.state.spend["2026-11-14"] = 10.0
+    w.labels_for("shop").ready_issues.append(INTAKE)
+    poll_intake(w)
+    poll_intake(w)
+    assert w.runs_started == 0 and w.labels["shop"].relabels == []
+    assert [text for _, text, _ in w.chat.sent] == ["shop#47 not started: the daily spend cap of $10.00 is reached ($10.00 spent). It stays factory:ready."]
+    w.state.spend.clear()
+    poll_intake(w)
+    assert w.runs_started == 1 and w.chat.last[1] == "started shop#47: Factory ready intake"
+
+
+def test_github_is_polled_every_few_minutes_not_every_tick(w):
+    w.app.tick(0)
+    w.app.tick(0)
+    assert w.labels["shop"].reads == 1 and w.labels["blog"].reads == 1
+    poll_intake(w)
+    assert w.labels["shop"].reads == 2
+
+
+def test_a_failed_poll_is_reported_once_and_does_not_stop_the_loop(w):
+    w.labels_for("shop").read_error = "gh issue list failed: offline"
+    poll_intake(w)
+    poll_intake(w)
+    assert [text for _, text, _ in w.chat.sent] == ["Could not read factory:ready issues in shop: gh issue list failed: offline"]
+    w.labels["shop"].read_error = ""
+    w.labels["shop"].ready_issues.append(INTAKE)
+    poll_intake(w)
+    assert w.runs_started == 1
+
+
+def test_a_failed_relabel_is_reported_with_the_start(w):
+    w.labels_for("shop").ready_issues.append(INTAKE)
+    w.labels["shop"].relabel_error = "gh issue edit failed: label not found"
+    poll_intake(w)
+    assert w.runs_started == 1
+    assert w.chat.last[1] == "started shop#47: Factory ready intake (label not changed: gh issue edit failed: label not found)"

@@ -1,8 +1,9 @@
 import json
 from pathlib import Path
 
+from concierge.issue import ReadyIssue
 from concierge.requests import Comment
-from pipeline.forge import comment_body, request_name
+from pipeline.forge import ForgeError, comment_body, request_name
 
 
 class FakeIssue:
@@ -95,3 +96,26 @@ class FakeCaffeinate:
 
     def terminate(self) -> None:
         self.stopped += 1
+
+
+class FakeLabels:
+    """One repo's open `factory:ready` issues, and the label swaps made to them."""
+
+    def __init__(self) -> None:
+        self.ready_issues: list[ReadyIssue] = []
+        self.relabels: list[tuple[int, str, str]] = []
+        self.reads = 0
+        self.read_error = ""
+        self.relabel_error = ""
+
+    def ready(self) -> list[ReadyIssue]:
+        self.reads += 1
+        if self.read_error:
+            raise ForgeError(self.read_error)
+        return list(self.ready_issues)
+
+    def relabel(self, number: int, old: str, new: str) -> None:
+        if self.relabel_error:
+            raise ForgeError(self.relabel_error)
+        self.relabels.append((number, old, new))
+        self.ready_issues = [issue for issue in self.ready_issues if issue.number != number]
