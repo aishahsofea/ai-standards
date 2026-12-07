@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from concierge.config import Config
-from concierge.state import RunId, State
+from concierge.state import RunId, RunRecord, State
 from concierge.supervisor import Outcome, Progress, Supervisor, run_budget
 from fakes import FakeCaffeinate, FakeSpawn
 from pipeline.cost import DEFAULT_BUDGET_USD
@@ -27,6 +27,32 @@ def test_a_new_run_is_headless_in_a_worktree_with_a_json_result(world, tmp_path)
     assert supervisor.start("shop", "Add dark mode") == RUN
     assert spawn.processes[0].argv == ["pipeline", "run", "Add dark mode", "--repo", str(repo), "--headless", "--worktree", "--json", "--events", str(tmp_path / "logs" / "shop-add-dark-mode.events.jsonl")]
     assert spawn.cwds == [repo]
+
+
+def test_an_issue_start_uses_the_pipelines_issue_slug(world, tmp_path):
+    supervisor, spawn, _, _, repo = world
+    assert supervisor.start_issue("shop", 47, "Factory: ready intake") == RunId("shop", "47-factory-ready-intake")
+    assert spawn.processes[0].argv == [
+        "pipeline", "run", "--issue", "47", "--repo", str(repo), "--headless", "--worktree", "--json",
+        "--events", str(tmp_path / "logs" / "shop-47-factory-ready-intake.events.jsonl"),
+    ]
+
+
+def test_an_issue_whose_run_exists_is_not_started_again(world):
+    supervisor, spawn, _, state, repo = world
+    state.runs["shop/47-intake"] = RunRecord("finished")
+    (repo / ".agent" / "runs" / "48-labels").mkdir(parents=True)
+    (repo / ".agent" / "runs" / "48-labels" / "state.json").write_text("{}")
+    assert "already exists" in supervisor.start_issue("shop", 47, "Intake")
+    assert "already exists" in supervisor.start_issue("shop", 48, "Labels")
+    assert spawn.processes == []
+
+
+def test_a_run_capped_before_it_launched_can_start_later(world):
+    supervisor, spawn, _, state, _ = world
+    state.runs["shop/47-intake"] = RunRecord("capped")
+    assert supervisor.start_issue("shop", 47, "Intake") == RunId("shop", "47-intake")
+    assert len(spawn.processes) == 1
 
 
 def test_a_resume_names_the_slug(world, tmp_path):

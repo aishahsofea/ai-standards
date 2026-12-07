@@ -1,10 +1,35 @@
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from concierge.requests import Comment
 from pipeline.forge import RunState, run_command
 from pipeline.run_dir import run_path
+
+READY = "factory:ready"
+RUNNING = "factory:running"
+
+
+@dataclass(frozen=True)
+class ReadyIssue:
+    number: int
+    title: str
+
+
+class GitHubLabels:
+    """One repo's factory labels, through `gh`, under the user's own login."""
+
+    def __init__(self, repo: Path, run: Callable[..., str] = run_command) -> None:
+        self.repo = repo
+        self.run = run
+
+    def ready(self) -> list[ReadyIssue]:
+        output = self.run(("gh", "issue", "list", "--label", READY, "--state", "open", "--json", "number,title"), self.repo, retry=True)
+        return sorted((ReadyIssue(issue["number"], issue["title"]) for issue in json.loads(output)), key=lambda issue: issue.number)
+
+    def relabel(self, number: int, old: str, new: str) -> None:
+        self.run(("gh", "issue", "edit", str(number), "--remove-label", old, "--add-label", new), self.repo)
 
 
 class GitHubIssue:

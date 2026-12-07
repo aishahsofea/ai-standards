@@ -2,7 +2,8 @@ import argparse
 import hashlib
 import os
 import sys
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from concierge.chat import Chat, Event, StdinChat
 from concierge.config import Config, home, load_config
 from concierge.evals import render_results, run_cases, run_start_cases
 from concierge.interpreter import UNCLEAR, ClaudeInterpreter, Interpreter
-from concierge.issue import GitHubIssue
+from concierge.issue import READY, RUNNING, GitHubIssue, GitHubLabels, ReadyIssue
 from concierge.notifier import Choice, build_prompt
 from concierge.poster import Gateway, Poster, Refused
 from concierge.requests import Request, blocked_note, decision_on, find_request, open_questions
@@ -19,6 +20,7 @@ from concierge.state import Bound, Message, RunId, State
 from concierge.supervisor import Outcome, Progress, Supervisor, run_budget, spawn_local
 from concierge.telegram import TelegramChat, bot_download, bot_http
 from concierge.voice import CommandTranscriber, Transcriber, TranscriptionError
+from pipeline.forge import ForgeError
 
 TOKEN_ENV = "CONCIERGE_TELEGRAM_TOKEN"
 CONFIRM_CHOICES = (Choice("Confirm", "confirm"), Choice("Cancel", "cancel"))
@@ -28,6 +30,7 @@ NO_STAGE = Bound("", 0, "")
 START_RUN = ""
 BUTTON_ONLY = {"confirm", "pick-repo"}
 RESUMABLE_BY_HAND = {"stopped", "error", "capped"}
+INTAKE_EVERY_S = 180.0
 PROGRESS_TEXT = {"plan-posted": "plan posted", "review-failed": "review failed, starting {detail}", "ci-green": "CI green", "blocked": "blocked: {stage}"}
 
 
@@ -42,7 +45,8 @@ def action_from(data: dict) -> Action:
 
 class Concierge:
     def __init__(
-        self, state: State, supervisor: Supervisor, poster: Poster, chat: Chat, interpreter: Interpreter, gateway_for, transcriber: Transcriber | None = None
+        self, state: State, supervisor: Supervisor, poster: Poster, chat: Chat, interpreter: Interpreter, gateway_for, labels_for,
+        transcriber: Transcriber | None = None, clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.state = state
         self.supervisor = supervisor
@@ -50,7 +54,11 @@ class Concierge:
         self.chat = chat
         self.interpreter = interpreter
         self.gateway_for = gateway_for
+        self.labels_for = labels_for
         self.transcriber = transcriber
+        self.clock = clock
+        self.next_intake = clock()
+        self.intake: dict[RunId, ReadyIssue] = {}
 
     def start(self) -> None:
         self._announce(self.supervisor.recover())
@@ -60,7 +68,48 @@ class Concierge:
         for event in self.chat.poll(timeout):
             self.handle(event)
         self._announce(self.supervisor.poll())
+        self._intake()
         self.state.save()
+
+    def _intake(self) -> None:
+        """Starts open `factory:ready` issues every few minutes; each is relabelled once it actually launches."""
+        if self.clock() >= self.next_intake:
+            self.next_intake = self.clock() + INTAKE_EVERY_S
+            for repo in self.supervisor.config.repos:
+                self._take_ready(repo)
+        for run, issue in list(self.intake.items()):
+            if run in self.supervisor.processes:
+                self._started(run.repo, issue)
+            if run not in self.supervisor.queue:
+                del self.intake[run]
+
+    def _take_ready(self, repo: str) -> None:
+        try:
+            ready = self.labels_for(repo).ready()
+        except ForgeError as error:
+            return self._say_once(f"{repo}:intake", f"Could not read {READY} issues in {repo}: {error}")
+        self.state.notified.pop(f"{repo}:intake", None)
+        for issue in ready:
+            key = f"{repo}#{issue.number}"
+            started = self.supervisor.start_issue(repo, issue.number, issue.title)
+            if isinstance(started, RunId):
+                self.intake[started] = issue
+                self.state.notified.pop(key, None)
+            elif started == self.supervisor.cap_refusal():
+                self._say_once(key, f"{key} not started: {started}. It stays {READY}.")
+
+    def _started(self, repo: str, issue: ReadyIssue) -> None:
+        try:
+            self.labels_for(repo).relabel(issue.number, READY, RUNNING)
+            note = ""
+        except ForgeError as error:
+            note = f" (label not changed: {error})"
+        self._say(f"started {repo}#{issue.number}: {issue.title}{note}")
+
+    def _say_once(self, key: str, text: str) -> None:
+        if key not in self.state.notified:
+            self._say(text)
+            self.state.notified[key] = text
 
     def handle(self, event: Event) -> None:
         match event.kind:
@@ -344,8 +393,11 @@ def build(home_dir: Path, chat: Chat) -> tuple[Concierge, Supervisor]:
     def gateway_for(run: RunId) -> GitHubIssue:
         return GitHubIssue(config.repos[run.repo], run.slug)
 
+    def labels_for(repo: str) -> GitHubLabels:
+        return GitHubLabels(config.repos[repo])
+
     transcriber = CommandTranscriber(config.transcribe_command) if config.transcribe_command else None
-    return Concierge(state, supervisor, Poster(state, gateway_for), chat, ClaudeInterpreter(), gateway_for, transcriber), supervisor
+    return Concierge(state, supervisor, Poster(state, gateway_for), chat, ClaudeInterpreter(), gateway_for, labels_for, transcriber), supervisor
 
 
 def chat_for(config: Config, environ: Mapping[str, str] = os.environ) -> Chat:
